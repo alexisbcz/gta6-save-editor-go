@@ -186,6 +186,76 @@ func TestMoneyOps(t *testing.T) {
 	}
 }
 
+func TestAddCheckingStacks(t *testing.T) {
+	f := setup(t)
+	for _, e := range f.Entries {
+		if e.C.Kind != "story" || e.BlockIndex("Inventory_2") < 0 {
+			continue
+		}
+		before, err := e.Account("checking")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.SetAccountWith("checking", "200000", true)
+		if err != nil {
+			t.Fatalf("%s: %v", e.Short(), err)
+		}
+		if res.Total.String() != "200000" || res.Left.Sign() != 0 {
+			t.Errorf("%s: total %s, left %s", e.Short(), res.Total, res.Left)
+		}
+		after, _ := e.Account("checking")
+		if len(after.Stacks) != len(before.Stacks)+len(res.Added) || len(after.Stacks) < 3 {
+			t.Errorf("%s: %d stacks before, %d added, %d after", e.Short(), len(before.Stacks), len(res.Added), len(after.Stacks))
+		}
+		seen := map[string]bool{}
+		all, _ := e.CashEntries()
+		for _, c := range all {
+			if seen[c.GUID] {
+				t.Errorf("%s: guid %s twice", e.Short(), c.GUID)
+			}
+			seen[c.GUID] = true
+		}
+		// nothing more to add for the same amount
+		if again, err := e.AddAccountStacks("checking", big.NewInt(200000)); err != nil || len(again) != 0 {
+			t.Errorf("%s: added again %v %v", e.Short(), again, err)
+		}
+		// a stat copy out of step is brought to the total even when the stacks already hold it
+		st := Accounts[0].Stat
+		if n, _ := e.syncStat(st, 0, false, "200000", "0", false); n > 0 {
+			r2, err := e.SetAccountWith("checking", "200000", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r2.StatRows < n || r2.Ledger {
+				t.Errorf("%s: stat rows %d (want at least %d), ledger %v", e.Short(), r2.StatRows, n, r2.Ledger)
+			}
+		}
+		if _, err := e.AddAccountStacks("savings", big.NewInt(1)); err == nil {
+			t.Error("savings stacks were added")
+		}
+	}
+	built, err := f.Build(f.Story(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Write(built); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := Open(f.Root, f.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range f2.Entries {
+		if e.C.Kind != "story" || e.BlockIndex("Inventory_2") < 0 {
+			continue
+		}
+		acc, err := e.Account("checking")
+		if err != nil || acc.Total.String() != "200000" {
+			t.Errorf("%s reopened: checking %v %v", e.Short(), acc.Total, err)
+		}
+	}
+}
+
 func TestMemStoreMatchesDisk(t *testing.T) {
 	f := setup(t)
 	names, err := f.Store.List()

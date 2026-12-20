@@ -1,6 +1,8 @@
 package editor
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -262,21 +264,51 @@ func (e *Entry) uiStatRows(k int) ([]uiStat, error) {
 
 // moveStat moves the stat copy of an amount: rows of metric stat (at scope, if given) that still hold old.
 func (e *Entry) moveStat(stat uint32, scope uint32, hasScope bool, old, lit string) error {
+	_, err := e.syncStat(stat, scope, hasScope, old, lit, false)
+	return err
+}
+
+// syncStat moves the rows of metric stat (at scope, if given) that hold old to lit. With all, when no row holds old
+// or lit (the copy is out of step with the stacks, as after stacks are added), every row of the metric gets lit.
+// It returns how many rows changed.
+func (e *Entry) syncStat(stat uint32, scope uint32, hasScope bool, old, lit string, all bool) (int, error) {
 	sk := e.BlockIndex("Stats_2")
 	if sk < 0 {
-		return nil
+		return 0, nil
 	}
 	rows, err := e.uiStatRows(sk)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	d := e.Docs[sk]
+	var mine []uiStat
 	for _, r := range rows {
-		if r.hasA && r.a == stat && (!r.hasB || r.b == 0) && (!hasScope || (r.hasC && r.c == scope)) && r.n != nil && d.Literal(r.n) == old {
-			d.Set(r.n, lit)
+		if r.hasA && r.a == stat && (!r.hasB || r.b == 0) && (!hasScope || (r.hasC && r.c == scope)) && r.n != nil {
+			mine = append(mine, r)
 		}
 	}
-	return nil
+	n, held := 0, false
+	for _, r := range mine {
+		switch d.Literal(r.n) {
+		case old:
+			held = true
+			if old != lit {
+				d.Set(r.n, lit)
+				n++
+			}
+		case lit:
+			held = true
+		}
+	}
+	if all && !held {
+		for _, r := range mine {
+			if d.Literal(r.n) != lit {
+				d.Set(r.n, lit)
+				n++
+			}
+		}
+	}
+	return n, nil
 }
 
 var (
@@ -376,46 +408,257 @@ func (e *Entry) Account(kind string) (*AccountState, error) {
 }
 
 // SetAccount sets an account's total: fills its tier stacks in order, each up to its cap. It never adds a stack, so
-// the most it can hold is the caps of the stacks this save has; the rest is returned as left. It moves the stat copy
-// and adds one ledger entry for the difference.
+// the most it can hold is the caps of the stacks this save has; the rest is returned as left. It brings the stat copy
+// to the total and adds one ledger entry for the difference.
 func (e *Entry) SetAccount(kind, v string) (total, left *big.Int, err error) {
-	acc, err := e.Account(kind)
+	r, err := e.SetAccountWith(kind, v, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(acc.Stacks) == 0 {
-		return nil, nil, fmt.Errorf("this save has no %s stack to put it in", acc.A.Name)
+	return r.Total, r.Left, nil
+}
+
+// AccountSet is what SetAccountWith did.
+type AccountSet struct {
+	Total, Left *big.Int
+	Added       []string // tiers whose stacks were added
+	StatRows    int      // stat copy rows changed
+	Ledger      bool     // a ledger entry was added
+}
+
+// SetAccountWith is SetAccount; with add, first the tier stacks the amount needs that the save lacks are added
+// (checking only: AddAccountStacks).
+func (e *Entry) SetAccountWith(kind, v string, add bool) (*AccountSet, error) {
+	acc, err := e.Account(kind)
+	if err != nil {
+		return nil, err
 	}
 	lit, err := wholeLiteral(v, i64lo, i64hi)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	want, _ := new(big.Int).SetString(lit, 10)
 	if want.Sign() < 0 {
-		return nil, nil, errors.New("the amount is below 0")
+		return nil, errors.New("the amount is below 0")
 	}
-	left = new(big.Int).Set(want)
+	r := &AccountSet{}
+	if add {
+		if r.Added, err = e.AddAccountStacks(kind, want); err != nil {
+			return nil, err
+		}
+		if acc, err = e.Account(kind); err != nil {
+			return nil, err
+		}
+	}
+	if len(acc.Stacks) == 0 {
+		hint := ""
+		if kind == "checking" {
+			hint = " (add them: money set checking with --add-stacks)"
+		}
+		return nil, fmt.Errorf("this save has no %s stack to put it in%s", acc.A.Name, hint)
+	}
+	left := new(big.Int).Set(want)
 	for _, c := range acc.Stacks {
 		cp := big.NewInt(c.Cap)
 		put := new(big.Int).Set(cp)
-		if left.Cmp(cp) < 0 {
+		if c.Cap < 0 || left.Cmp(cp) < 0 {
 			put.Set(left)
 		}
 		left.Sub(left, put)
 		c.doc.Set(c.n, put.String())
 	}
-	total = new(big.Int).Sub(want, left)
+	total := new(big.Int).Sub(want, left)
+	r.Total, r.Left = total, left
+	// the stat copy follows the total even when the stacks already held it (it may be out of step)
+	if r.StatRows, err = e.syncStat(acc.A.Stat, 0, false, acc.Total.String(), total.String(), true); err != nil {
+		return nil, err
+	}
 	if total.Cmp(acc.Total) != 0 {
-		if err := e.moveStat(acc.A.Stat, 0, false, acc.Total.String(), total.String()); err != nil {
-			return nil, nil, err
-		}
 		if k := e.BlockIndex("ScriptBankLedger"); k >= 0 {
 			if err := e.addLedgerEntry(k, acc.A.Ledger, new(big.Int).Sub(total, acc.Total), total); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
+			r.Ledger = true
 		}
 	}
-	return total, left, nil
+	return r, nil
+}
+
+// Where the accounts' stacks are: the inventory whose id is c0000002 (low 32 bits), its item section, and that
+// section's parallel columns.
+const (
+	accountInv = 0xc0000002
+	itemSec    = "$0xfc8f2620"
+	colGUID    = "$0xb4bfeab1" // int64
+	colAge     = "$0xc5730137" // int
+	colItem    = "$0xbe8e255c" // int: the item (cash)
+	colSlot    = "$0x12ae4287" // int: the item slot (the tier)
+	colQty     = "$0xe3fead7a" // int64: the amount
+	colFlag    = "$0x63b44f39" // bool
+)
+
+var stackCols = []string{colGUID, colAge, colItem, colSlot, colQty, colFlag}
+
+// colArr is a column's values: {"$content":…, "$data":[…]} or a plain array.
+func colArr(n *jsonx.Node) *jsonx.Node {
+	if n == nil {
+		return nil
+	}
+	if n.T == 'o' {
+		n = n.Get("$data")
+	}
+	if n == nil || n.T != 'a' {
+		return nil
+	}
+	return n
+}
+
+// AddAccountStacks adds, empty, the tier stacks an account needs to hold amount that the save lacks: tiers are taken
+// in order until their caps hold the amount (at least the first), and each one missing gets a new cash row in the
+// account inventory (a fresh guid no block of the save uses, the newest age the section has, quantity 0). Only BuckMe
+// checking: a save may lack its stacks when the account was never paid into. It returns the tiers added.
+func (e *Entry) AddAccountStacks(kind string, amount *big.Int) ([]string, error) {
+	if kind != "checking" {
+		return nil, fmt.Errorf("only BuckMe checking stacks can be added, not %s", kind)
+	}
+	acc, err := e.Account(kind)
+	if err != nil {
+		return nil, err
+	}
+	have := map[int]bool{}
+	for _, c := range acc.Stacks {
+		have[c.Tier] = true
+	}
+	var add []int
+	room := new(big.Int)
+	for t, slot := range acc.A.Tiers {
+		cp := e.capOf(slot)
+		if !have[t] {
+			add = append(add, t)
+		}
+		if cp < 0 {
+			break
+		}
+		room.Add(room, big.NewInt(cp))
+		if room.Cmp(amount) >= 0 {
+			break
+		}
+	}
+	if len(add) == 0 {
+		return nil, nil
+	}
+	k := e.BlockIndex("Inventory_2")
+	if k < 0 {
+		return nil, errors.New("this save has no Inventory_2 block")
+	}
+	_, path, _, err := e.blockRoot(k)
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	guid := func(text string) (string, error) {
+		for i := 0; i < 64; i++ {
+			var b [8]byte
+			if _, err := rand.Read(b[:]); err != nil {
+				return "", err
+			}
+			g := strconv.FormatInt(int64(binary.LittleEndian.Uint64(b[:])), 10)
+			if len(strings.TrimPrefix(g, "-")) < 15 || used[g] || strings.Contains(text, g) || e.anyBlockHas(g, k) {
+				continue
+			}
+			used[g] = true
+			return g, nil
+		}
+		return "", errors.New("no fresh guid found")
+	}
+	var names []string
+	err = e.Docs[k].Splice(func(text string, root *jsonx.Node) (string, error) {
+		node := walk(root, path)
+		invs := node.Get("$0x789bdd41")
+		if invs == nil || invs.T != 'a' {
+			return "", errors.New("Inventory_2 has no inventory list")
+		}
+		var sec *jsonx.Node
+		for _, inv := range invs.Items {
+			idn := inv.Get("$0x3e226822")
+			if idn == nil {
+				continue
+			}
+			iv, ok := new(big.Int).SetString(text[idn.S:idn.E], 10)
+			if ok && uint32(new(big.Int).And(iv, big.NewInt(0xffffffff)).Uint64()) == accountInv {
+				sec = inv.Get(itemSec)
+				break
+			}
+		}
+		if sec == nil || sec.T != 'o' {
+			return "", fmt.Errorf("Inventory_2 has no inventory %08x with an item section", uint32(accountInv))
+		}
+		arrs := make([]*jsonx.Node, len(stackCols))
+		n := -1
+		for i, h := range stackCols {
+			a := colArr(sec.Get(h))
+			if a == nil {
+				return "", fmt.Errorf("the account inventory has no column %s", h)
+			}
+			if n >= 0 && len(a.Items) != n {
+				return "", errors.New("the account inventory's columns are not the same length")
+			}
+			n, arrs[i] = len(a.Items), a
+			if text[a.E-1] != ']' {
+				return "", errors.New("the account inventory has an unexpected shape")
+			}
+		}
+		age := int64(0)
+		for _, x := range arrs[1].Items {
+			if v, err := strconv.ParseInt(text[x.S:x.E], 10, 64); err == nil && v > age {
+				age = v
+			}
+		}
+		vals := make([][]string, len(stackCols))
+		for _, t := range add {
+			g, err := guid(text)
+			if err != nil {
+				return "", err
+			}
+			slot, _ := strconv.ParseUint(acc.A.Tiers[t], 16, 32)
+			row := []string{g, strconv.FormatInt(age, 10), strconv.FormatUint(cashItem, 10), strconv.FormatUint(slot, 10), "0", "false"}
+			for i := range row {
+				vals[i] = append(vals[i], row[i])
+			}
+			names = append(names, acc.A.Names[t])
+		}
+		type ins struct {
+			at int
+			s  string
+		}
+		var all []ins
+		for i, a := range arrs {
+			s := strings.Join(vals[i], ",")
+			if len(a.Items) > 0 {
+				s = "," + s
+			}
+			all = append(all, ins{a.E - 1, s})
+		}
+		sort.SliceStable(all, func(i, j int) bool { return all[i].at > all[j].at })
+		for _, x := range all {
+			text = text[:x.at] + x.s + text[x.at:]
+		}
+		return text, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+// anyBlockHas says whether a block other than skip has s in its text.
+func (e *Entry) anyBlockHas(s string, skip int) bool {
+	for i, d := range e.Docs {
+		if i != skip && strings.Contains(d.Result(), s) {
+			return true
+		}
+	}
+	return false
 }
 
 // uiJoaat is the page's joaat: bytes as signed, no lowercasing.
