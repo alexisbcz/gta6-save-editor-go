@@ -1,0 +1,17 @@
+# Game-derived data (made by `gta6save prepare` on your own machine): never committed
+/data/
+*.json
+wbsign.js
+editor.html
+*.html
+# Saves, backups and anything made from them: never committed
+saves/
+*SARC*
+*~[0-9a-fA-F]*[0-9a-fA-F]/
+*.zip
+backups/
+*.bin
+*.out
+# Build output
+/gta6save
+/dist/
