@@ -19,6 +19,13 @@ of the emulators named below. Back up your saves.
 
     go install github.com/alexisbcz/gta6-save-editor-go/cmd/gta6save@latest
 
+## Web version
+
+**https://gta6save.richelieu.cloud** runs the same code compiled to WebAssembly, in your browser: you pick the
+upstream page (it stays in the browser's own storage) and your saves folder or a zip, and edits come back as a zip of
+the edited folder, next to a zip of the original. Nothing is uploaded, and the site hosts and fetches no game data.
+Build it yourself with `web/build.sh` (output in `web/dist`, any static file server will do).
+
 ## The data step (`prepare`)
 
 Opening a story save needs the game's white-box AES tables and its signing routine, and the story tools need the
@@ -100,13 +107,16 @@ forward to the target. Upstream marks this as passing its tests but not yet load
     gta6save money ~/larp/saves
     gta6save money ~/larp/saves set lucia 20000
     gta6save money ~/larp/saves set savings 600000
+    gta6save money ~/larp/saves set checking 200000 --add-stacks
     gta6save money ~/larp/saves fix checking
     gta6save money ~/larp/saves max
 
 Jason's and Lucia's wallets, Jason's home stash, BuckMe checking and Family Savings, as upstream's Money tab.
 Checking and savings are one cash stack per tier, each with its own cap: `set` takes the total and fills the tiers in
-order (what does not fit in the stacks the save has is left out and reported), moves the stat copy, and adds one bank
-ledger entry. `fix` moves the extra of a tier over its cap into the higher tiers (the game only counts savings goals
+order (what does not fit in the stacks the save has is left out and reported), brings the stat copy to the total (also
+when the stacks already held it), and adds one bank ledger entry. A save may have no checking stack at all (the
+account was never paid into), and then `set checking` fails: `--add-stacks` first adds the checking tier stacks the
+amount needs, empty, each with a new id. `fix` moves the extra of a tier over its cap into the higher tiers (the game only counts savings goals
 and raises the checking limit when the tiers are right). `max` sets every wallet to the most it holds. Amounts may be
 written `$20,000`. An empty wallet has no stack in the save, so it can't be set.
 
