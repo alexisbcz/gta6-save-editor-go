@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>gta6save web: GTA VI save editor in your browser</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>gta6save <span class="sub">web</span></h1>
+  <p>A save editor for GTA VI story saves (Xbox Series build v1.0.2.1, as VIctory, larp and VODKA store them). It is
+  <a href="https://github.com/alexisbcz/gta6-save-editor-go">gta6-save-editor-go</a> compiled to WebAssembly, a port of
+  <a href="https://github.com/0x000NULL/gta6-save-editor">0x000NULL/gta6-save-editor</a>. Unofficial: not affiliated with
+  or endorsed by Rockstar Games or Take-Two Interactive.</p>
+  <div class="box privacy">
+    <strong>Everything happens in this browser tab.</strong> Nothing you pick is uploaded: there is no server-side
+    processing, no analytics, no cookies and no external resources (the page only loads its own files, and its
+    content security policy forbids anything else). This site does not host, bundle or fetch any game data: you
+    give it the upstream editor page yourself, and what it reads out of it is kept in this browser's own storage only.
+  </div>
+</header>
+
+<main>
+<section class="box warn">
+  <h2>Before you start</h2>
+  <ul>
+    <li><strong>Close the game before you put edited saves back.</strong> The game keeps its saves open and writes them on its own.</li>
+    <li><strong>Keep backups.</strong> Download the original zip (step 4) before the edited one, and keep it.</li>
+    <li>Only build <strong>v1.0.2.1</strong> (Xbox Series) saves. A save that does not look like that build wrote it is not edited unless you tick <em>write anyway</em>: an edit may not load.</li>
+    <li>Upstream has loaded in the game: rebuilt saves, skips to the starts of chapters 2 to 5 and to the end. Skips to the middle of a chapter, playing missions by hand after a skip, the skipped missions' rewards and <em>rewind</em> are not tested in the game.</li>
+    <li>A skip writes the story graph, the completion records, the discovery entries, the story stats and the award cash. It does not give what the skipped missions' own scripts hand out (ledger entries, items, vehicles, contacts and texts, unlocks…).</li>
+    <li>PlayStation saves (<code>sdimg_…</code>) can't be opened: they are encrypted with the console's own key.</li>
+  </ul>
+</section>
+
+<section class="box" id="s-data">
+  <h2><span class="n">1</span> The game data</h2>
+  <p>Opening a story save needs the game's AES tables and signing routine, and the story tools need its story graph,
+  names, schema and cash caps. They belong to Rockstar, so they are not on this site. The upstream editor page
+  (<code>editor.html</code>, from the upstream project's live page) carries them: save that page yourself and pick it here.
+  It is read in this tab, and the data taken out of it is kept in this browser (IndexedDB) for your next visit.</p>
+  <label class="file">Upstream editor page <input type="file" id="page" accept=".html,.htm,text/html"></label>
+  <p class="status" id="data-status">Starting…</p>
+  <button type="button" id="forget" class="quiet" hidden>Forget the data kept in this browser</button>
+</section>
+
+<section class="box" id="s-saves">
+  <h2><span class="n">2</span> Your saves</h2>
+  <p>Pick the saves folder (or any folder above it): VIctory's unzipped F1 EXPORT SAVE, larp's
+  <code>Larp\data\7952987A\saves</code>, or VODKA's <code>data\7952987A</code>. Or pick a zip of it, such as VIctory's
+  export. The files are read into this tab; your folder is never changed.</p>
+  <div class="row">
+    <label class="file">Folder <input type="file" id="dir" webkitdirectory multiple></label>
+    <label class="file">or zip <input type="file" id="zip" accept=".zip,application/zip"></label>
+  </div>
+  <p class="status" id="saves-status">No saves yet.</p>
+  <div id="containers"></div>
+</section>
+
+<section class="box" id="s-tools">
+  <h2><span class="n">3</span> Edit</h2>
+  <div class="row">
+    <label>Container <select id="slot"><option value="">the story save the game opens</option></select></label>
+    <label class="check"><input type="checkbox" id="force"> write anyway if the save looks like another build</label>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button type="button" data-tab="missions" class="on">Missions</button>
+    <button type="button" data-tab="story">Story</button>
+    <button type="button" data-tab="money">Money</button>
+    <button type="button" data-tab="json">Export / import</button>
+  </nav>
+
+  <div class="tab" id="t-missions">
+    <p>Every mission by chapter with its state. <em>Complete</em> delivers the result of a mission on offer; <em>Skip here</em> moves the story forward to it.</p>
+    <button type="button" id="list-missions">List missions</button>
+    <div id="missions"></div>
+  </div>
+
+  <div class="tab" id="t-story" hidden>
+    <div class="grid">
+      <label>Operation
+        <select id="op">
+          <option value="skip">skip: forward to a mission, a chapter or the end</option>
+          <option value="complete">complete: deliver an on-offer mission's result</option>
+          <option value="rewind">rewind: go back to a mission or a chapter (untested in the game)</option>
+        </select></label>
+      <label>Target
+        <input id="target" list="targets" placeholder='chapter 3, end, a mission id, title or node' autocomplete="off"></label>
+      <datalist id="targets"></datalist>
+      <label>Protective Custody outcome
+        <select id="ending"><option>A</option><option>B</option></select></label>
+      <label>Award cash goes to
+        <select id="give"><option value="auto">auto (the pocket with most room)</option><option value="jason">Jason</option><option value="lucia">Lucia</option><option value="stash">Jason's home stash</option><option value="nobody">nobody</option></select></label>
+      <label class="for-complete">Result code (complete; empty: 0, or 1 for ending B of the final mission)
+        <input id="code" type="number" min="0" step="1"></label>
+    </div>
+    <div class="checks">
+      <label class="check for-skip"><input type="checkbox" id="pass-target"> also deliver the target's result (a mission that starts by itself)</label>
+      <label class="check for-skip"><input type="checkbox" id="no-epilogue"> with <em>end</em>: stop before the last The End of the Road</label>
+      <label class="check for-skip"><input type="checkbox" id="no-place"> with <em>chapter 2</em>: keep the character and spot the save has</label>
+      <label class="check"><input type="checkbox" id="keep-ahead"> keep completion records ahead of the story</label>
+    </div>
+    <div class="row">
+      <button type="button" id="story-preview">Preview</button>
+      <button type="button" id="story-apply" class="primary">Apply</button>
+    </div>
+  </div>
+
+  <div class="tab" id="t-money" hidden>
+    <p>Jason's and Lucia's wallets, Jason's home stash, BuckMe checking and Family Savings. Checking and savings are one
+    cash stack per tier with its own cap: <em>set</em> fills the tiers in order, moves the stat copy and adds one bank
+    ledger entry. An empty wallet has no stack, so it can't be set.</p>
+    <button type="button" id="money-show">Show money</button>
+    <h3>Set</h3>
+    <div class="grid">
+      <label>Who <select id="who">
+        <option value="lucia">Lucia's wallet</option><option value="jason">Jason's wallet</option><option value="stash">Jason's home stash</option>
+        <option value="checking">BuckMe checking</option><option value="savings">Family Savings</option></select></label>
+      <label>Amount <input id="amount" inputmode="numeric" placeholder="20,000"></label>
+    </div>
+    <label class="check" id="add-stacks-row"><input type="checkbox" id="add-stacks"> add the checking tier stacks the amount needs that the save lacks
+      (for a save with no checking stack, where setting checking fails)</label>
+    <div class="row">
+      <button type="button" id="set-preview">Preview</button>
+      <button type="button" id="set-apply" class="primary">Apply</button>
+    </div>
+    <h3>Fix and max</h3>
+    <p>Fix moves the extra of a tier over its cap into the higher tiers (the game only counts savings goals and raises the
+    checking limit when the tiers are right). Max sets every wallet and the stash to the most they hold.</p>
+    <div class="row">
+      <button type="button" data-money="fix checking">Fix checking</button>
+      <button type="button" data-money="fix savings">Fix savings</button>
+      <button type="button" data-money="max">Max wallets</button>
+    </div>
+  </div>
+
+  <div class="tab" id="t-json" hidden>
+    <p><em>Export</em> gives the container's blocks as one JSON file (each block is the game's own JSON, only indented).
+    Edit it, then <em>import</em> it: unchanged blocks stay byte for byte, changed ones must be valid JSON, and story
+    blocks are run through the story skip's checks.</p>
+    <button type="button" id="export">Export JSON</button>
+    <h3>Import</h3>
+    <label class="file">Edited JSON <input type="file" id="import-file" accept=".json,application/json"></label>
+    <div class="row">
+      <button type="button" id="import-preview">Preview</button>
+      <button type="button" id="import-apply" class="primary">Apply</button>
+    </div>
+  </div>
+
+  <h3>Output</h3>
+  <pre id="out" aria-live="polite"></pre>
+</section>
+
+<section class="box" id="s-download">
+  <h2><span class="n">4</span> Download</h2>
+  <p>Edits apply to the copy in this tab, one after the other. Download the original first and keep it; then the edited
+  folder. The zips hold every file you picked, under the same names: unzip the edited one where the folder you picked
+  sits (its parent) and let it replace the files, or for a VIctory export use F1 IMPORT SAVE. Close the game first.</p>
+  <p class="status" id="changed">No edits yet.</p>
+  <div class="row">
+    <button type="button" id="dl-orig" disabled>Download the original (backup)</button>
+    <button type="button" id="dl-edit" class="primary" disabled>Download the edited folder</button>
+    <button type="button" id="reset" class="quiet" disabled>Drop the edits</button>
+  </div>
+</section>
+</main>
+
+<footer>
+  <p>MIT licence. Source: <a href="https://github.com/alexisbcz/gta6-save-editor-go">github.com/alexisbcz/gta6-save-editor-go</a>.
+  The original editor is Copyright (c) 2026 Ethan Aldrich. The command-line version does the same from a terminal.</p>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

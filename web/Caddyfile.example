@@ -1,0 +1,16 @@
+# A Caddy site for the web version (web/dist copied to /var/www/gta6save). The CSP keeps the page to its own files.
+example.org {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Cache-Control "no-cache"
+	}
+	@wasm path *.wasm
+	header @wasm Content-Type application/wasm
+	root * /var/www/gta6save
+	file_server
+}

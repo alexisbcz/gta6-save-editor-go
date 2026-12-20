@@ -15,3 +15,8 @@ backups/
 # Build output
 /gta6save
 /dist/
+
+# The web version: its page is source, its build output is not
+!/web/index.html
+/web/dist/
+*.wasm
