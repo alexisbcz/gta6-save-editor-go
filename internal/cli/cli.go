@@ -177,7 +177,10 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 				return nil, fmt.Errorf("unknown flag %s", a)
 			}
 			fl = append(fl, a)
-			if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); f != nil && !(ok && bf.IsBoolFlag()) && i+1 < len(args) {
+			if f == nil { // -h, -help
+				continue
+			}
+			if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !(ok && bf.IsBoolFlag()) && i+1 < len(args) {
 				fl = append(fl, args[i+1])
 				i++
 			}
