@@ -32,6 +32,7 @@ const usage = `gta6save: edit GTA VI story saves (Xbox Series v1.0.2.1; VIctory,
   gta6save rewind <saves dir> <target>        go back in the story to a mission or "chapter N"
   gta6save money <saves dir> [get]            wallets, home stash, checking and savings
   gta6save money <saves dir> set <who> <amount>   who: jason, lucia, stash, checking, savings
+                                              (set checking --add-stacks: add the tier stacks it lacks)
   gta6save money <saves dir> fix <checking|savings>
   gta6save money <saves dir> max              every wallet (and the stash) to its cap
   gta6save export <saves dir> [-o file]       a container's blocks as JSON
@@ -680,6 +681,7 @@ func (r *run) cmdMoney(args []string) error {
 	var c common
 	fs := r.flags("money", flag.ContinueOnError)
 	c.add(fs, true)
+	addStacks := fs.Bool("add-stacks", false, "with set checking: first add the checking tier stacks the amount needs that the save lacks")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -710,14 +712,26 @@ func (r *run) cmdMoney(args []string) error {
 			return errors.New("usage: gta6save money <saves dir> set <jason|lucia|stash|checking|savings> <amount>")
 		}
 		who, amount := strings.ToLower(pos[2]), editor.CleanAmount(pos[3])
+		if *addStacks && who != "checking" {
+			return errors.New("--add-stacks is for set checking only")
+		}
 		if who == "checking" || who == "savings" {
-			total, left, err := e.SetAccount(who, amount)
+			res, err := e.SetAccountWith(who, amount, *addStacks)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(r.Out, "%s: set to %s.", accountName(who), money(total.String()))
-			if left.Sign() > 0 {
-				fmt.Fprintf(r.Out, " %s does not fit in this save's stacks and was left out.", money(left.String()))
+			if len(res.Added) > 0 {
+				fmt.Fprintf(r.Out, "%s: added the stack(s) of tier %s.\n", accountName(who), strings.Join(res.Added, ", "))
+			}
+			fmt.Fprintf(r.Out, "%s: set to %s.", accountName(who), money(res.Total.String()))
+			if res.Left.Sign() > 0 {
+				fmt.Fprintf(r.Out, " %s does not fit in this save's stacks and was left out.", money(res.Left.String()))
+				if who == "checking" && !*addStacks {
+					fmt.Fprint(r.Out, " --add-stacks adds the tiers it needs.")
+				}
+			}
+			if res.StatRows > 0 {
+				fmt.Fprintf(r.Out, " Stat copy updated (%d row(s)).", res.StatRows)
 			}
 			fmt.Fprintln(r.Out)
 		} else {
