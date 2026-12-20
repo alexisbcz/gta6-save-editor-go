@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -24,7 +25,7 @@ import (
 type Entry struct {
 	Name   string // <name>~<16 hex>
 	Rel    string // its vN folder, relative to the root
-	Dir    string // absolute vN folder
+	Dir    string // the vN folder (absolute on disk; Rel for a folder in memory)
 	V      int
 	C      *savecore.Container
 	Docs   []*jsonx.Doc // story: one per JSAV block; settings: one for the whole text
@@ -35,12 +36,136 @@ type Entry struct {
 
 // Folder is an opened saves folder.
 type Folder struct {
-	Root    string
+	Root    string // the folder's path (or name, for a folder in memory)
 	Entries []*Entry
 	Data    *gamedata.Data
+	Store   Store
 }
 
 var reFile = regexp.MustCompile(`^(.*/)?([^/]+~[0-9A-Fa-f]{16})/v(\d+)/([01]|manifest)$`)
+
+// Store is where a folder's files are: a directory on disk, or files held in memory (a browser's pick).
+type Store interface {
+	// List is every file, as slash-separated paths relative to the root.
+	List() ([]string, error)
+	ReadFile(rel string) ([]byte, error)
+	// WriteFile replaces a file.
+	WriteFile(rel string, b []byte) error
+}
+
+type dirStore struct{ root string }
+
+func (s dirStore) List() ([]string, error) {
+	var out []string
+	err := filepath.WalkDir(s.root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(s.root, p)
+		rel = filepath.ToSlash(rel)
+		if e.IsDir() {
+			if p != s.root && strings.HasPrefix(e.Name(), "saves-") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		out = append(out, rel)
+		return nil
+	})
+	return out, err
+}
+
+func (s dirStore) ReadFile(rel string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(s.root, filepath.FromSlash(rel)))
+}
+
+func (s dirStore) WriteFile(rel string, b []byte) error {
+	p := filepath.Join(s.root, filepath.FromSlash(rel))
+	tmp := p + ".gta6save-tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// MemStore is a folder held in memory: paths (slash-separated, relative to the root) in their order, and bytes.
+type MemStore struct {
+	Names []string
+	Files map[string][]byte
+}
+
+// NewMemStore copies the files; paths are cleaned of a leading "./" or "/" and backslashes.
+func NewMemStore(names []string, files map[string][]byte) *MemStore {
+	m := &MemStore{Files: map[string][]byte{}}
+	for _, n := range names {
+		b, ok := files[n]
+		if !ok {
+			continue
+		}
+		c := strings.TrimLeft(strings.TrimPrefix(strings.ReplaceAll(n, `\`, "/"), "./"), "/")
+		if _, dup := m.Files[c]; !dup {
+			m.Names = append(m.Names, c)
+		}
+		m.Files[c] = append([]byte(nil), b...)
+	}
+	return m
+}
+
+func (m *MemStore) List() ([]string, error) {
+	var out []string
+	for _, n := range m.Names {
+		skip := false
+		parts := strings.Split(n, "/")
+		for i, part := range parts[:len(parts)-1] {
+			if i == 0 {
+				continue // the folder picked may itself be called saves-…
+			}
+			if strings.HasPrefix(part, "saves-") {
+				skip = true
+			}
+		}
+		if !skip {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func (m *MemStore) ReadFile(rel string) ([]byte, error) {
+	b, ok := m.Files[rel]
+	if !ok {
+		return nil, fmt.Errorf("%s: %w", rel, fs.ErrNotExist)
+	}
+	return b, nil
+}
+
+func (m *MemStore) WriteFile(rel string, b []byte) error {
+	if _, ok := m.Files[rel]; !ok {
+		m.Names = append(m.Names, rel)
+	}
+	m.Files[rel] = append([]byte(nil), b...)
+	return nil
+}
+
+// Zip is every file of the store in its order, as stored zip entries, read back to check it.
+func (m *MemStore) Zip() ([]byte, error) { return zipChecked(m.Names, m.Files) }
+
+func zipChecked(names []string, files map[string][]byte) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := savecore.WriteZip(&buf, names, files); err != nil {
+		return nil, err
+	}
+	got, _, err := savecore.ReadZip(buf.Bytes())
+	if err != nil || len(got) != len(files) {
+		return nil, errors.New("the zip does not read back")
+	}
+	for n, b := range files {
+		if !bytes.Equal(got[n], b) {
+			return nil, errors.New("the zip does not read back")
+		}
+	}
+	return buf.Bytes(), nil
+}
 
 // Open reads every container under root (a saves folder or a folder above it; `saves-…` backup folders are skipped).
 func Open(root string, d *gamedata.Data) (*Folder, error) {
@@ -48,38 +173,32 @@ func Open(root string, d *gamedata.Data) (*Folder, error) {
 	if err != nil {
 		return nil, err
 	}
+	return OpenStore(abs, dirStore{abs}, d)
+}
+
+// OpenStore reads every container of a store; name is what the folder is called in reports.
+func OpenStore(name string, st Store, d *gamedata.Data) (*Folder, error) {
 	type found struct {
 		key, name, rel string
 		v              int
 	}
 	by := map[string]*found{}
 	files := map[string]bool{}
-	err = filepath.WalkDir(abs, func(p string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(abs, p)
-		rel = filepath.ToSlash(rel)
-		if e.IsDir() {
-			if p != abs && strings.HasPrefix(e.Name(), "saves-") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	list, err := st.List()
+	if err != nil {
+		return nil, err
+	}
+	for _, rel := range list {
 		files[rel] = true
 		m := reFile.FindStringSubmatch(rel)
 		if m == nil {
-			return nil
+			continue
 		}
 		key := m[1] + m[2]
 		v, _ := strconv.Atoi(m[3])
 		if cur := by[key]; cur == nil || v > cur.v {
 			by[key] = &found{key: key, name: m[2], rel: fmt.Sprintf("%s/v%d", key, v), v: v}
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	var keys []string
 	for k, f := range by {
@@ -91,25 +210,28 @@ func Open(root string, d *gamedata.Data) (*Folder, error) {
 		return nil, errors.New("no save containers found (looked for <name>~<16 hex>/vN/0 and /1)")
 	}
 	sort.Strings(keys)
-	F := &Folder{Root: abs, Data: d}
+	F := &Folder{Root: name, Data: d, Store: st}
 	var codec *savecore.Codec
 	if d != nil {
 		codec = d.Codec
 	}
 	for _, k := range keys {
 		f := by[k]
-		dir := filepath.Join(abs, filepath.FromSlash(f.rel))
-		b0, err := os.ReadFile(filepath.Join(dir, "0"))
+		b0, err := st.ReadFile(f.rel + "/0")
 		if err != nil {
 			return nil, err
 		}
-		b1, err := os.ReadFile(filepath.Join(dir, "1"))
+		b1, err := st.ReadFile(f.rel + "/1")
 		if err != nil {
 			return nil, err
 		}
 		c, err := codec.Open(b0, b1)
 		if err != nil {
 			return nil, fmt.Errorf("%s/0: %w", f.rel, err)
+		}
+		dir := f.rel
+		if ds, ok := st.(dirStore); ok {
+			dir = filepath.Join(ds.root, filepath.FromSlash(f.rel))
 		}
 		e := &Entry{Name: f.name, Rel: f.rel, Dir: dir, V: f.v, C: c, d: d}
 		switch {
@@ -262,49 +384,49 @@ func (f *Folder) Build(main *Entry, now time.Time) ([]Built, error) {
 	return out, nil
 }
 
-// Backup writes a zip of every file of every container as it is on disk now; returns its path.
-func (f *Folder) Backup(dir string, now time.Time) (string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
+// BackupZip is a zip of every file of every container as the store has it now (each named <root name>/<path>), read
+// back to check it.
+func (f *Folder) BackupZip() ([]byte, error) {
+	base := path.Base(filepath.ToSlash(f.Root))
+	list, err := f.Store.List()
+	if err != nil {
+		return nil, err
 	}
-	base := filepath.Base(f.Root)
 	var names []string
 	files := map[string][]byte{}
 	for _, e := range f.Entries {
-		ents, err := os.ReadDir(e.Dir)
-		if err != nil {
-			return "", err
-		}
-		for _, x := range ents {
-			if x.IsDir() {
+		for _, rel := range list {
+			if !strings.HasPrefix(rel, e.Rel+"/") || strings.Contains(rel[len(e.Rel)+1:], "/") {
 				continue
 			}
-			b, err := os.ReadFile(filepath.Join(e.Dir, x.Name()))
+			b, err := f.Store.ReadFile(rel)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
-			n := base + "/" + e.Rel + "/" + x.Name()
+			n := base + "/" + rel
 			names = append(names, n)
 			files[n] = b
 		}
 	}
-	p := filepath.Join(dir, fmt.Sprintf("%s ORIGINAL backup %s.zip", base, now.Format("20060102-150405")))
-	var buf bytes.Buffer
-	if err := savecore.WriteZip(&buf, names, files); err != nil {
+	z, err := zipChecked(names, files)
+	if err != nil {
+		return nil, errors.New("the backup zip does not read back")
+	}
+	return z, nil
+}
+
+// Backup writes BackupZip into dir; returns its path.
+func (f *Folder) Backup(dir string, now time.Time) (string, error) {
+	z, err := f.BackupZip()
+	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	// read it back
-	got, _, err := savecore.ReadZip(buf.Bytes())
-	if err != nil || len(got) != len(files) {
-		return "", errors.New("the backup zip does not read back")
-	}
-	for n, b := range files {
-		if !bytes.Equal(got[n], b) {
-			return "", errors.New("the backup zip does not read back")
-		}
+	p := filepath.Join(dir, fmt.Sprintf("%s ORIGINAL backup %s.zip", path.Base(filepath.ToSlash(f.Root)), now.Format("20060102-150405")))
+	if err := os.WriteFile(p, z, 0o644); err != nil {
+		return "", err
 	}
 	return p, nil
 }
@@ -316,17 +438,13 @@ func (f *Folder) Write(built []Built) error {
 			n string
 			d []byte
 		}{{"0", b.B0}, {"1", b.B1}} {
-			p := filepath.Join(b.E.Dir, x.n)
-			tmp := p + ".gta6save-tmp"
-			if err := os.WriteFile(tmp, x.d, 0o644); err != nil {
+			rel := b.E.Rel + "/" + x.n
+			if err := f.Store.WriteFile(rel, x.d); err != nil {
 				return err
 			}
-			if err := os.Rename(tmp, p); err != nil {
-				return err
-			}
-			back, err := os.ReadFile(p)
+			back, err := f.Store.ReadFile(rel)
 			if err != nil || !bytes.Equal(back, x.d) {
-				return fmt.Errorf("%s read back different: restore the backup zip", p)
+				return fmt.Errorf("%s read back different: restore the backup zip", rel)
 			}
 		}
 	}

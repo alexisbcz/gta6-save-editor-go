@@ -124,6 +124,29 @@ func Prepare(page, dir string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	abs, _ := filepath.Abs(page)
+	files, m, err := Extract(raw, abs)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	for name, b := range files {
+		tmp := filepath.Join(dir, name+".tmp")
+		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+// Extract reads the data out of the upstream page's bytes and checks it; it returns the data folder's files (by
+// name) and their manifest. source is what the manifest says the page was (a path or a file name).
+func Extract(raw []byte, source string) (map[string][]byte, *Manifest, error) {
 	html := string(raw)
 	sc := scripts(html)
 	var signer, core, ui string
@@ -138,52 +161,39 @@ func Prepare(page, dir string) (*Manifest, error) {
 		}
 	}
 	if signer == "" || core == "" || ui == "" {
-		return nil, errors.New("this does not look like the save editor page (editor.html): its signer, save core or data script is missing")
+		return nil, nil, errors.New("this does not look like the save editor page (editor.html): its signer, save core or data script is missing")
 	}
 	files := map[string][]byte{fSigner: []byte(signer)}
 	sg, err := wbsign.Load(signer)
 	if err != nil {
-		return nil, fmt.Errorf("the page's signer: %w", err)
+		return nil, nil, fmt.Errorf("the page's signer: %w", err)
 	}
 	aes, err := constLiteral(core, "AES")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	files[fAES] = []byte(aes)
 	for name, f := range map[string]string{"STORYFLOW": fFlow, "NAMES": fNames, "SCHEMA": fSchema, "BUILD": fBuild, "CASHSLOTS": fCash} {
 		lit, err := constLiteral(ui, name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !json.Valid([]byte(lit)) {
-			return nil, fmt.Errorf("the page's %s is not JSON", name)
+			return nil, nil, fmt.Errorf("the page's %s is not JSON", name)
 		}
 		files[f] = []byte(lit)
 	}
-	// check that it all loads before anything is written
+	// check that it all loads before anything is kept
 	d, err := parse(files)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	d.Signer = sg
 	sum := sha256.Sum256(raw)
-	abs, _ := filepath.Abs(page)
-	m := &Manifest{Version: Version, Source: abs, SHA256: hex.EncodeToString(sum[:]), Prepared: time.Now().UTC().Truncate(time.Second), Build: d.Build.ID, Cases: sg.Cases()}
+	m := &Manifest{Version: Version, Source: source, SHA256: hex.EncodeToString(sum[:]), Prepared: time.Now().UTC().Truncate(time.Second), Build: d.Build.ID, Cases: sg.Cases()}
 	mb, _ := json.MarshalIndent(m, "", "  ")
 	files[fManifest] = mb
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	for name, b := range files {
-		tmp := filepath.Join(dir, name+".tmp")
-		if err := os.WriteFile(tmp, b, 0o644); err != nil {
-			return nil, err
-		}
-		if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-			return nil, err
-		}
-	}
-	return m, nil
+	return files, m, nil
 }
 
 // Build is the game build the data is for (build.json).
@@ -247,7 +257,10 @@ func parse(files map[string][]byte) (*Data, error) {
 	return d, nil
 }
 
-// Load reads the data folder; with signer false the signer is compiled only when a story save is written.
+// Files are the names of a data folder's files.
+var Files = []string{fSigner, fAES, fFlow, fNames, fSchema, fBuild, fCash, fManifest}
+
+// Load reads the data folder; the signer is compiled only when a story save is written.
 func Load(dir string) (*Data, error) {
 	files := map[string][]byte{}
 	for _, f := range []string{fAES, fFlow, fNames, fSchema, fBuild, fCash, fManifest} {
@@ -260,25 +273,49 @@ func Load(dir string) (*Data, error) {
 		}
 		files[f] = b
 	}
+	d, err := load(files, "in "+dir, "run `gta6save prepare` again")
+	if err != nil {
+		return nil, err
+	}
+	d.Codec.Signer = &lazySigner{read: func() ([]byte, error) { return os.ReadFile(filepath.Join(dir, fSigner)) }, d: d}
+	return d, nil
+}
+
+// LoadFiles loads the files Extract returned (kept by the caller, as a browser keeps them).
+func LoadFiles(files map[string][]byte) (*Data, error) {
+	for _, f := range Files {
+		if _, ok := files[f]; !ok {
+			return nil, fmt.Errorf("%w: no %s. Pick the upstream editor page (editor.html) again", ErrMissing, f)
+		}
+	}
+	d, err := load(files, "kept", "pick the upstream page again")
+	if err != nil {
+		return nil, err
+	}
+	sig := files[fSigner]
+	d.Codec.Signer = &lazySigner{read: func() ([]byte, error) { return sig, nil }, d: d}
+	return d, nil
+}
+
+func load(files map[string][]byte, where, again string) (*Data, error) {
 	d, err := parse(files)
 	if err != nil {
-		return nil, fmt.Errorf("the data in %s is damaged (%v): run `gta6save prepare` again", dir, err)
+		return nil, fmt.Errorf("the data %s is damaged (%v): %s", where, err, again)
 	}
 	if err := json.Unmarshal(files[fManifest], &d.Manifest); err != nil || d.Manifest.Version != Version {
-		return nil, fmt.Errorf("the data in %s was made by another version: run `gta6save prepare` again", dir)
+		return nil, fmt.Errorf("the data %s was made by another version: %s", where, again)
 	}
-	d.Codec.Signer = &lazySigner{path: filepath.Join(dir, fSigner), d: d}
 	return d, nil
 }
 
 type lazySigner struct {
-	path string
+	read func() ([]byte, error)
 	d    *Data
 }
 
 func (l *lazySigner) Sign(msg []byte) ([]byte, error) {
 	if l.d.Signer == nil {
-		src, err := os.ReadFile(l.path)
+		src, err := l.read()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrMissing, err)
 		}

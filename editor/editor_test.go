@@ -185,3 +185,41 @@ func TestMoneyOps(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMemStoreMatchesDisk(t *testing.T) {
+	f := setup(t)
+	names, err := f.Store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{}
+	for _, n := range names {
+		if files[n], err = f.Store.ReadFile(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := NewMemStore(names, files)
+	g, err := OpenStore("saves", m, f.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Entries) != len(f.Entries) || g.Story().Name != f.Story().Name {
+		t.Fatal("the folder in memory opens differently")
+	}
+	if _, err := g.Story().MaxMoney(); err != nil {
+		t.Skip(err)
+	}
+	built, err := g.Build(g.Story(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Write(built); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore("saves", m, f.Data); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(m.Files[built[0].E.Rel+"/0"], files[built[0].E.Rel+"/0"]) {
+		t.Error("the store was not written")
+	}
+}
